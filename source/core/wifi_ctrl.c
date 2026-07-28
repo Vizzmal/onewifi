@@ -45,7 +45,10 @@ unsigned int startTime[MAX_NUM_RADIOS];
 #define BUF_SIZE              256
 extern webconfig_error_t webconfig_ctrl_apply(webconfig_subdoc_t *doc, webconfig_subdoc_data_t *data);
 void get_action_frame_evt_params(uint8_t *frame, uint32_t len, frame_data_t *mgmt_frame, wifi_event_subtype_t *evt_subtype);
-
+int set_bus_bool_param(bus_handle_t *handle, const char *paramNames, bool data_value);
+#if defined(CONFIG_IEEE80211BE) && !defined(CONFIG_GENERIC_MLO)
+static void update_rfc_mlo_enable(bool init);
+#endif
 static void ctrl_queue_timeout_scheduler_tasks(wifi_ctrl_t *ctrl);
 static int pending_states_webconfig_analyzer(void *arg);
 static int bus_check_and_subscribe_events(void* arg);
@@ -1493,6 +1496,11 @@ int init_wifi_ctrl(wifi_ctrl_t *ctrl)
 
     ctrl->bus_events_subscribed = false;
     ctrl->tunnel_events_subscribed = false;
+    ctrl->last_mlo_rfc_enable = false;
+    ctrl->last_mlo_rfc_enable_notify_status_pending = false;
+    ctrl->last_mlo_rfc_enable_notify_status = false;
+    ctrl->last_mlo_rfc_notify_task_id = 0;
+    ctrl->last_mlo_rfc_notify_retry_count = 0;
 
 #if defined (FEATURE_SUPPORT_WEBCONFIG)
     register_with_webconfig_framework();
@@ -1919,7 +1927,9 @@ int start_wifi_ctrl(wifi_ctrl_t *ctrl)
 
     /* start wifi apps */
     wifi_hal_platform_post_init();
-
+#if defined(CONFIG_IEEE80211BE) && !defined(CONFIG_GENERIC_MLO)
+    update_rfc_mlo_enable(true);
+#endif
     if (monitor_ret == 0) {
         //Start Wifi Monitor Thread
         start_wifi_health_monitor_thread();
@@ -3291,6 +3301,147 @@ UINT getNumberVAPsPerRadio(UINT radioIndex)
 }
 
 #if defined(CONFIG_IEEE80211BE) && !defined(CONFIG_GENERIC_MLO)
+#define MLO_RFC_NOTIFY_PARAM_COUNT 2
+
+static int set_bus_bool_param_task(void *arg)
+{
+    wifi_util_dbg_print(WIFI_CTRL, "%s:%d: Entering\n", __FUNCTION__, __LINE__);
+    (void)arg;
+    static const char *notify_params[MLO_RFC_NOTIFY_PARAM_COUNT] = {
+        WIFI_NETWORKDEVICESSTATUS_MLORFCENABLE, WIFI_INTERFACEDEVICESWIFI_MLORFCENABLE
+    };
+
+    wifi_mgr_t *wifi_mgr = get_wifimgr_obj();
+    if (wifi_mgr == NULL) {
+        wifi_util_error_print(WIFI_CTRL, "%s:%d: Failed to get wifi_mgr object\n", __FUNCTION__,
+            __LINE__);
+        return TIMER_TASK_COMPLETE;
+    }
+
+    bool all_params_updated = true;
+    if (wifi_mgr->ctrl.last_mlo_rfc_notify_retry_count > 0) {
+        wifi_mgr->ctrl.last_mlo_rfc_notify_retry_count--;
+    }
+
+    for (int i = 0; i < MLO_RFC_NOTIFY_PARAM_COUNT; i++) {
+        const char *param_name = notify_params[i];
+
+        if (set_bus_bool_param(&wifi_mgr->ctrl.handle, param_name,
+                wifi_mgr->ctrl.last_mlo_rfc_enable) != RETURN_OK) {
+            wifi_util_error_print(WIFI_CTRL, "%s:%d: Failed to update %s\n", __FUNCTION__, __LINE__,
+                param_name);
+            all_params_updated = false;
+        } else {
+            wifi_util_info_print(WIFI_CTRL, "%s:%d: Parameter %s updated to %s\n", __FUNCTION__,
+                __LINE__, param_name, wifi_mgr->ctrl.last_mlo_rfc_enable ? "true" : "false");
+        }
+    }
+
+    if (all_params_updated) {
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status = true;
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status_pending = false;
+        return TIMER_TASK_COMPLETE;
+    }
+
+    if (wifi_mgr->ctrl.last_mlo_rfc_notify_retry_count == 0) {
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status = false;
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status_pending = false;
+        return TIMER_TASK_COMPLETE;
+    }
+
+    wifi_util_dbg_print(WIFI_CTRL, "%s:%d: reschedule\n", __FUNCTION__, __LINE__);
+
+    if (scheduler_add_timer_task(wifi_mgr->ctrl.sched, FALSE,
+            &wifi_mgr->ctrl.last_mlo_rfc_notify_task_id, set_bus_bool_param_task, NULL, 1000, 1,
+            FALSE) != RETURN_OK) {
+        wifi_util_error_print(WIFI_CTRL, "%s:%d: Failed to reschedule timer task\n", __FUNCTION__,
+            __LINE__);
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status = false;
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status_pending = false;
+    }
+
+    return TIMER_TASK_COMPLETE;
+}
+/**
+ * Update the MLO RFC enable status based on the current VAP configurations.
+ * This function checks all radios and their VAPs to determine if any VAP has a
+ * valid MLD ID and updates the corresponding MLO RFC enable status IF there was
+ * a RFC status differs from previously recorded.
+ * @param init - true when it is being called from the bootup path,
+ *               false when it is being called from the vap config update path
+ */
+static void update_rfc_mlo_enable(bool init)
+{
+    wifi_util_dbg_print(WIFI_CTRL, "%s:%d: Entering\n", __FUNCTION__, __LINE__);
+    wifi_mgr_t *wifi_mgr = get_wifimgr_obj();
+    bool mlo_rfc_enable = false;
+    bool state_changed = false;
+    unsigned int i, j;
+
+    if (wifi_mgr == NULL) {
+        wifi_util_error_print(WIFI_CTRL, "%s:%d: Failed to get wifi_mgr object\n", __FUNCTION__,
+            __LINE__);
+        return;
+    }
+
+    for (i = 0; i < getNumberRadios(); i++) {
+        for (j = 0; j < getNumberVAPsPerRadio(i); j++) {
+            wifi_vap_info_t *vap = &wifi_mgr->radio_config[i].vaps.vap_map.vap_array[j];
+            if (vap == NULL) {
+                continue;
+            }
+
+            if (isVapSTAMesh(vap->vap_index)) {
+                continue;
+            }
+
+            if (vap->u.bss_info.mld_info.common_info.mld_id < MLD_UNIT_COUNT) {
+                mlo_rfc_enable = true;
+                break;
+            }
+        }
+        if (mlo_rfc_enable) {
+            break;
+        }
+    }
+    wifi_util_dbg_print(WIFI_CTRL, "%s:%d: state change ?\n", __FUNCTION__, __LINE__);
+
+    state_changed = (mlo_rfc_enable != wifi_mgr->ctrl.last_mlo_rfc_enable);
+    if (state_changed) {
+        wifi_mgr->ctrl.last_mlo_rfc_enable = mlo_rfc_enable;
+    }
+
+    wifi_util_dbg_print(WIFI_CTRL, "%s:%d: state change - %s\n", __FUNCTION__, __LINE__,
+        state_changed ? "true" : "false");
+
+    if ((init || state_changed || (wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status != true))) {
+        if (wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status_pending) {
+            if (scheduler_cancel_timer_task(wifi_mgr->ctrl.sched,
+                    wifi_mgr->ctrl.last_mlo_rfc_notify_task_id) != RETURN_OK) {
+                wifi_util_error_print(WIFI_CTRL,
+                    "%s:%d: Failed to cancel previous MLO RFC notify task\n", __FUNCTION__,
+                    __LINE__);
+                wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status_pending = false;
+                // best-effort - proceed to with the update
+            }
+        }
+        wifi_util_dbg_print(WIFI_CTRL, "%s:%d: Starting subroutine\n", __FUNCTION__, __LINE__);
+
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status = false;
+        wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status_pending = true;
+        wifi_mgr->ctrl.last_mlo_rfc_notify_retry_count = 5;
+
+        if (scheduler_add_timer_task(wifi_mgr->ctrl.sched, FALSE,
+                &wifi_mgr->ctrl.last_mlo_rfc_notify_task_id, set_bus_bool_param_task, NULL, 1000, 1,
+                FALSE) != RETURN_OK) {
+            wifi_util_error_print(WIFI_CTRL, "%s:%d: Failed to schedule timer task for MLO RFC\n",
+                __FUNCTION__, __LINE__);
+            wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status_pending = false;
+            wifi_mgr->ctrl.last_mlo_rfc_enable_notify_status = false;
+        }
+    }
+}
+
 /* A radio is MLO-capable only if it is enabled, not in EcoPowerDown, and running 802.11be. */
 static bool is_radio_mlo_capable(unsigned int radio_index)
 {
