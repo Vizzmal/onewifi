@@ -1845,8 +1845,15 @@ int process_ext_scan_results(vap_svc_t *svc, void *arg)
     } else if (num) {
         ext->candidates_list.scan_list = (bss_candidate_t *) realloc(ext->candidates_list.scan_list,
                     ((num + ext->candidates_list.scan_count) * sizeof(bss_candidate_t)));
-        scan_list = ext->candidates_list.scan_list + ext->candidates_list.scan_count;
-        ext->candidates_list.scan_count += num;
+        if (ext->candidates_list.scan_list == NULL) {
+            wifi_util_error_print(WIFI_CTRL, "%s:%d: realloc failed\n", __func__, __LINE__);
+            num = 0;
+            return 0;
+        }
+        else {
+          scan_list = ext->candidates_list.scan_list + ext->candidates_list.scan_count;
+          ext->candidates_list.scan_count += num;
+        }
     }
 
     for (i = 0; i < num; i++) {
