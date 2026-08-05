@@ -3460,7 +3460,7 @@ static wifi_vap_info_t *webconfig_find_vap_by_name(webconfig_subdoc_decoded_data
 typedef struct {
     wifi_mld_common_info_t *mld_conf;
     wifi_vap_info_t        *vap_info;
-    bool                    is_compatible;
+    bool                   is_compatible;
 } mld_group_entry_t;
 
 /**
@@ -3522,7 +3522,7 @@ static unsigned int get_radio_private_mld_link_id(wifi_vap_info_map_t *mgr_vap_m
  * @param vap_names      Array of VAP names to filter (ignored if data == NULL)
  * @param vap_names_size Number of entries in vap_names (ignored if data == NULL)
  * @param log_type       Log module (WIFI_MGR, WIFI_DB, etc.)
- * @return Bitmask of radio indices where mld_enable was changed
+ * @return Bitmask of radio indices where mld_enable or link_id was changed
  */
 unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
     char **vap_names, unsigned int vap_names_size, wifi_dbg_type_t log_type)
@@ -3532,6 +3532,8 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
     mac_addr_str_t mac_str = { 0 };
     unsigned int radio_bitmap = 0;
     unsigned int i;
+    /* MLD_enable cached array representing original state of mld_enable VAPs.*/
+    bool original_mld_enable[MAX_VAP] = { 0 };
 
     for (i = 0; i < MLD_UNIT_COUNT; i++) {
         unsigned int total_candidates = 0;
@@ -3559,6 +3561,7 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
                 wifi_vap_info_t *mgr_vap = &mgr_vap_map->vap_array[k];
                 wifi_vap_info_t *target_vap = NULL;
                 wifi_mld_common_info_t *mld_conf = NULL;
+                bool was_enabled = false;
 
                 if (isVapSTAMesh(mgr_vap->vap_index)) {
                     continue;
@@ -3598,22 +3601,28 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
 
                 /* Seed mld_addr and disable MLD on first pass only.
                  * Subsequent group iterations must not overwrite values
-                 * already propagated by an earlier group. */
+                 * already propagated by an earlier group.*/
                 if (i == 0) {
+                    original_mld_enable[mgr_vap->vap_index] =
+                        mgr_vap->u.bss_info.mld_info.common_info.mld_enable;
                     memcpy(mld_conf->mld_addr, mgr_vap->u.bss_info.bssid, sizeof(mac_address_t));
-                    if (mld_conf->mld_enable) {
-                        radio_bitmap |= (1u << mgr_vap->radio_index);
-                    }
                     mld_conf->mld_enable = false;
                 }
 
+                was_enabled = original_mld_enable[mgr_vap->vap_index];
                 /* Skip disabled VAPs */
                 if (target_vap->u.bss_info.enabled == false) {
+                    if (was_enabled) {
+                        radio_bitmap |= (1u << mgr_vap->radio_index);
+                    }
                     continue;
                 }
 
                 /* Validate MLD configuration bounds */
                 if (mld_conf->mld_id >= MLD_UNIT_COUNT || mld_conf->mld_link_id >= MAX_NUM_MLD_LINKS) {
+                    if (was_enabled) {
+                        radio_bitmap |= (1u << mgr_vap->radio_index);
+                    }
                     continue;
                 }
 
@@ -3624,10 +3633,13 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
 
                 /* Radio must be enabled and in 802.11be mode for MLO VAP */
                 if (is_radio_mlo_capable(mgr_vap->radio_index) == false) {
-                    wifi_util_info_print(log_type,
+                    wifi_util_dbg_print(log_type,
                         "%s:%d: vap_index=%d excluded from MLO unit %d "
                         "(radio %u not enabled/EDPD/BE)\n",
                         __func__, __LINE__, mgr_vap->vap_index, i, mgr_vap->radio_index);
+                    if (was_enabled) {
+                        radio_bitmap |= (1u << mgr_vap->radio_index);
+                    }
                     continue;
                 }
 
@@ -3658,7 +3670,7 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
                     entry->is_compatible = true;
                     compatible_count++;
                 } else {
-                    wifi_util_info_print(log_type,
+                    wifi_util_dbg_print(log_type,
                         "%s:%d: vap_index=%d excluded from MLO group %d "
                         "(SSID/security mismatch with main link)\n",
                         __func__, __LINE__, entry->vap_info->vap_index, i);
@@ -3670,10 +3682,15 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
         if (compatible_count < MIN_MLO_GROUP_SIZE || main_link_vap == NULL ||
                 memcmp(mlo_mac, zero_mac, sizeof(mac_address_t)) == 0) {
             if (total_candidates > 0) {
-                wifi_util_info_print(log_type,
-                    "%s:%d: MLO group %d disabled (compatible_count=%u, main_link=%s)\n",
-                    __func__, __LINE__, i, compatible_count,
-                    main_link_vap ? "Found" : "Missing");
+                wifi_util_dbg_print(log_type,
+                    "%s:%d: MLO group %d disabled (compatible_count=%u, main_link=%s)\n", __func__,
+                    __LINE__, i, compatible_count, main_link_vap ? "Found" : "Missing");
+                for (k = 0; k < total_candidates; k++) {
+                    mld_group_entry_t *entry = &entries[k];
+                    if (original_mld_enable[entry->vap_info->vap_index] == true) {
+                        radio_bitmap |= (1u << entry->vap_info->radio_index);
+                    }
+                }
             }
             continue;
         }
@@ -3685,12 +3702,20 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
                 mld_group_entry_t *entry = &entries[j];
 
                 if (!entry->is_compatible) {
+                    wifi_util_info_print(log_type,
+                        "%s:%d: MLO disabled for VAP %d - not compatible with MLO group %d\n",
+                        __func__, __LINE__, entry->vap_info->vap_index, entry->mld_conf->mld_id);
+                    if (original_mld_enable[entry->vap_info->vap_index] == true) {
+                        radio_bitmap |= (1u << entry->vap_info->radio_index);
+                    }
                     continue;
                 }
 
                 entry->mld_conf->mld_enable = true;
                 memcpy(entry->mld_conf->mld_addr, mlo_mac, sizeof(mac_address_t));
-                radio_bitmap |= (1u << entry->vap_info->radio_index);
+                if (original_mld_enable[entry->vap_info->vap_index] == false) {
+                    radio_bitmap |= (1u << entry->vap_info->radio_index);
+                }
 
                 wifi_util_info_print(log_type,
                     "%s:%d: MLO Enabled! mld_addr=%s for vap_index=%d (link_id=%d, mld_id=%d)\n",
@@ -3698,6 +3723,11 @@ unsigned int update_mld_groups(webconfig_subdoc_decoded_data_t *data,
                     entry->mld_conf->mld_link_id, entry->mld_conf->mld_id);
             }
         }
+    }
+
+    if (radio_bitmap != 0) {
+        wifi_util_dbg_print(log_type, "%s:%d: MLO status changed - radio bitmap: 0x%X\n", __func__, __LINE__,
+            radio_bitmap);
     }
 
     return radio_bitmap;
