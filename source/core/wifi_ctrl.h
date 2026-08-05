@@ -284,6 +284,12 @@ typedef struct wifi_ctrl {
     bool                hotspot_client_dhcp_failure_subscribed;
     bool                multiap_sta_enabled;
     int                 multiap_timer_id;
+    bool last_mlo_rfc_enable;
+    bool last_mlo_rfc_enable_notify_status_pending;
+    bool last_mlo_rfc_enable_notify_status;
+    int last_mlo_rfc_notify_task_id;
+    unsigned int last_mlo_rfc_notify_retry_count;
+
 } wifi_ctrl_t;
 
 
